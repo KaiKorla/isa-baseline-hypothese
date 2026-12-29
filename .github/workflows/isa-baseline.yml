@@ -1,0 +1,122 @@
+name: ISA Baseline Investigation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  investigate:
+    name: ISA baseline (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-26.04
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Operating system
+        run: |
+          cat /etc/os-release
+          uname -a
+
+      - name: Host CPU
+        run: |
+          lscpu
+
+      - name: APT architecture variants
+        run: |
+          apt-config dump | grep -i Architecture-Variants \
+            || echo "No architecture variant configured"
+
+      - name: Compiler information
+        run: |
+          command -v cc
+          readlink -f "$(command -v cc)"
+          cc --version
+          cc -v
+
+      - name: Compiler environment
+        run: |
+          env | grep -E \
+            '^(CC|CXX|CFLAGS|CPPFLAGS|CXXFLAGS|LDFLAGS|RUSTFLAGS)=' \
+            || true
+
+      - name: Effective compiler target defaults
+        run: |
+          cc -Q -O3 --help=target
+
+      - name: Relevant predefined compiler macros
+        run: |
+          cc -O3 -dM -E -x c /dev/null \
+            | grep -E '__BMI|__AVX|__SSE' \
+            || true
+
+      - name: Compile with default ISA
+        run: |
+          cc -O3 -c probe.c -o probe-default.o
+
+      - name: Compile with explicit ISA baselines
+        run: |
+          cc -O3 -march=x86-64 \
+            -c probe.c -o probe-v1.o
+
+          cc -O3 -march=x86-64-v2 \
+            -c probe.c -o probe-v2.o
+
+          cc -O3 -march=x86-64-v3 \
+            -c probe.c -o probe-v3.o
+
+      - name: Disassemble all objects
+        run: |
+          for object in probe-*.o; do
+            echo "::group::${object}"
+            objdump -d -M intel "$object"
+            readelf -n "$object"
+            echo "::endgroup::"
+          done
+
+      - name: Summarize ISA evidence
+        run: |
+          {
+            echo "## ISA investigation"
+            echo
+            echo '```text'
+            apt-config dump | grep -i Architecture-Variants \
+              || echo "No architecture variant configured"
+
+            cc -Q -O3 --help=target \
+              | grep -E 'march=|mtune=|mbmi|mavx'
+            echo '```'
+            echo
+            echo "| Object | BLSR | YMM registers |"
+            echo "|---|---|---|"
+
+            for object in probe-*.o; do
+              disassembly="$(objdump -d -M intel "$object")"
+
+              bmi1=No
+              avx256=No
+
+              if grep -qw blsr <<< "$disassembly"; then
+                bmi1=Yes
+              fi
+
+              if grep -Eq '\bymm[0-9]+\b' <<< "$disassembly"; then
+                avx256=Yes
+              fi
+
+              echo "| $object | $bmi1 | $avx256 |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
